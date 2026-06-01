@@ -1,0 +1,4 @@
+aiohttp
+orjson
+gspread
+google-auth
