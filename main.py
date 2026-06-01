@@ -183,7 +183,7 @@ async def main():
 
     if profiles:
         print(f"📤 Writing {len(profiles)} rows to Google Sheets...")
-        headers = list({k for row in profiles for k in row.keys()})
+        headers = sorted(list({k for row in profiles for k in row.keys()}))
         
         if not headers:
             print("⚠️  No headers found in profiles. Exiting.")
