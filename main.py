@@ -148,7 +148,7 @@ def batch_update_sheet(sheet, sheet_data):
             for i in range(0, total_rows, BATCH_WRITE_SIZE):
                 batch = sheet_data[i:i + BATCH_WRITE_SIZE]
                 start_row = i + 1
-                range_name = f'A{start_row}' if i == 0 else f'A{start_row}'
+                range_name = f'A{start_row}'
                 
                 print(f"  📝 Writing rows {start_row} to {start_row + len(batch) - 1}...")
                 sheet.update(range_name=range_name, values=batch)
@@ -203,7 +203,14 @@ async def main():
         try:
             client = get_gspread_client()
             sheet = client.open_by_key(SHEET_ID).sheet1
+            
+            print("🧹 Clearing old data...")
             sheet.clear()
+            
+            print("📐 Resizing spreadsheet to fit all new data...")
+            # THIS IS THE CRITICAL FIX: Add enough rows and columns so the batch update doesn't crash
+            sheet.resize(rows=len(sheet_data), cols=len(headers))
+            
             batch_update_sheet(sheet, sheet_data)
             print(f"✨ SUCCESS: Pipeline completed at maximum safe velocity.")
         except Exception as e:
