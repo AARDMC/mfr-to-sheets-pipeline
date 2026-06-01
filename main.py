@@ -31,38 +31,58 @@ def get_gspread_client():
     creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
     return gspread.authorize(creds)
 
-# --- 3. DYNAMIC PARSER ---
+# --- 3. DYNAMIC PARSER (UPGRADED) ---
 def dynamic_parser(api_payload):
     cleaned_record = {}
+    
     for key, val in api_payload.items():
+        # Handle Nested Dictionaries (e.g., status, region, ownership, woreda)
         if isinstance(val, dict):
+            # Try to grab the most logical 'name' or 'label'
             extracted_val = (val.get("name") or val.get("woredaName") or
-                             val.get("description") or val.get("label"))
+                             val.get("description") or val.get("label") or
+                             val.get("code"))
+            
+            # If standard keys fail, search the dictionary manually for anything that looks like a name
             if not extracted_val:
                 for k, v in val.items():
                     if "name" in k.lower() and isinstance(v, str) and v.strip():
                         extracted_val = v
                         break
+            
             cleaned_record[key] = str(extracted_val).strip() if extracted_val else ""
+            
+        # Handle Lists (e.g., facilitysFacilityTypes, facilityClinicalServices)
         elif isinstance(val, list):
             clean_list = []
             for item in val:
                 if isinstance(item, dict):
+                    # Look for the service/type name inside the list item
                     name = (item.get("name") or item.get("serviceName") or
                             item.get("facilityTypeName") or item.get("code"))
+                    
+                    # Special fallback for deep facility types
                     if not name and "facilityType" in item:
                         ft = item["facilityType"]
                         if isinstance(ft, dict):
                             name = ft.get("name") or ft.get("facilityTypeName")
                         else:
                             name = ft
+                            
                     if name: clean_list.append(str(name).strip())
                 else:
                     clean_list.append(str(item).strip())
+            # Join multiple list items with a comma so they fit in one Google Sheet cell
             cleaned_record[key] = ", ".join(clean_list)
+            
+        # Handle standard text, numbers, and nulls
         else:
-            cleaned_record[key] = "" if val in [None, "", "N/A", "null"] else str(val)
+            if val is None or val == "" or str(val).lower() in ["n/a", "null", "<null>"]:
+                cleaned_record[key] = ""
+            else:
+                cleaned_record[key] = str(val)
 
+    # Backup logic for facilityType if the primary column is still blank
     if not cleaned_record.get("facilityType"):
         types_list = api_payload.get("facilitysFacilityTypes")
         if isinstance(types_list, list) and types_list:
@@ -76,6 +96,7 @@ def dynamic_parser(api_payload):
                     elif ft_obj.get("name"):
                         cleaned_record["facilityType"] = str(ft_obj.get("name")).strip()
                         break
+                        
     return cleaned_record
 
 # --- 4. ASYNC ETL LOGIC ---
@@ -89,7 +110,7 @@ async def fetch_page_async(session, page_number, semaphore):
                         data = orjson.loads(await response.read())
                         return data.get("model", [])
                     elif response.status == 429:
-                        wait_time = 2 ** attempt  # Exponential backoff: 1, 2, 4 seconds
+                        wait_time = 2 ** attempt
                         print(f"⏳ Rate limited on page {page_number}, waiting {wait_time}s...")
                         await asyncio.sleep(wait_time)
             except Exception as e:
@@ -104,9 +125,7 @@ async def get_all_facility_ids_async(session):
     addis_ids = set(GUARANTEED_IDS)
     
     page_semaphore = asyncio.Semaphore(MAX_CONCURRENT_PAGES)
-    # Generate 150 pages immediately (covers up to 75,000 facilities at 500 per page)
     tasks = [fetch_page_async(session, p, page_semaphore) for p in range(1, 151)]
-    
     pages_data = await asyncio.gather(*tasks)
     
     for data in pages_data:
@@ -131,7 +150,7 @@ async def fetch_single_facility_async(session, fac_id, semaphore):
                         data = orjson.loads(await resp.read())
                         return dynamic_parser(data["model"])
                     elif resp.status == 429:
-                        wait_time = 2 ** attempt  # Exponential backoff
+                        wait_time = 2 ** attempt
                         await asyncio.sleep(wait_time)
             except Exception as e:
                 if attempt < 2:
@@ -143,7 +162,6 @@ def batch_update_sheet(sheet, sheet_data):
     """Batch write data to Google Sheets with retry logic."""
     for attempt in range(3):
         try:
-            # Calculate batch size to stay within API limits
             total_rows = len(sheet_data)
             for i in range(0, total_rows, BATCH_WRITE_SIZE):
                 batch = sheet_data[i:i + BATCH_WRITE_SIZE]
@@ -168,7 +186,6 @@ def batch_update_sheet(sheet, sheet_data):
 async def main():
     print("--- Starting Hyper-Speed ETL ---")
     
-    # Optimize network layer connection reuse
     connector = aiohttp.TCPConnector(limit=MAX_CONCURRENT_DETAILS, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as session:
         ids = await get_all_facility_ids_async(session)
@@ -183,6 +200,8 @@ async def main():
 
     if profiles:
         print(f"📤 Writing {len(profiles)} rows to Google Sheets...")
+        
+        # ALPHABETIZE HEADERS so columns stay organized and predictable
         headers = sorted(list({k for row in profiles for k in row.keys()}))
         
         if not headers:
@@ -194,7 +213,6 @@ async def main():
             row = []
             for h in headers:
                 val = str(p.get(h, ""))
-                # If the text is huge, cut it off at 49,000 characters to pass Google Sheets limits
                 if len(val) > 49000:
                     val = val[:49000] + "... [TRUNCATED DUE TO GOOGLE SHEETS LIMIT]"
                 row.append(val)
@@ -208,7 +226,6 @@ async def main():
             sheet.clear()
             
             print("📐 Resizing spreadsheet to fit all new data...")
-            # THIS IS THE CRITICAL FIX: Add enough rows and columns so the batch update doesn't crash
             sheet.resize(rows=len(sheet_data), cols=len(headers))
             
             batch_update_sheet(sheet, sheet_data)
