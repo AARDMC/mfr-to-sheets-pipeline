@@ -194,7 +194,7 @@ async def main():
             sheet_data.append(row)
 
         client = get_gspread_client()
-        sheet = client.open_by_key(SHEET_ID).sheet1
+        sheet = client.open_by_key(SHEET_ID).worksheet("MFR")
         
         print("🧹 Clearing old data...")
         sheet.clear()
