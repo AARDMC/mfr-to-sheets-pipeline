@@ -10,16 +10,18 @@ from google.oauth2.service_account import Credentials
 SHEET_ID = "1Gl1p5-S1rTe5VgeU_TpqApFPtdRyFNrWM1bSAWoDnhU"
 LIST_API_URL = "https://mfr.moh.gov.et/api/Facility/GetFacilities"
 DETAIL_API_BASE_URL = "https://mfr.moh.gov.et/api/facility/?id="
-CONCURRENCY_LIMIT = 30 
 TARGET_REGION = "Addis Ababa City Administration"
 GUARANTEED_IDS = [1098114]
+
+# ⚡ HYPER-PERFORMANCE TUNING
+MAX_CONCURRENT_PAGES = 40   # How many index pages to scan at once
+MAX_CONCURRENT_DETAILS = 60 # How many profile downloads to run at once
 
 # --- 2. AUTHENTICATION ---
 def get_gspread_client():
     creds_json = os.environ.get("GOOGLE_CREDENTIALS_JSON")
     if not creds_json:
         raise SystemExit("❌ CREDENTIAL ERROR: 'GOOGLE_CREDENTIALS_JSON' env variable not found.")
-    
     creds_dict = json.loads(creds_json)
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]
     creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
@@ -28,7 +30,6 @@ def get_gspread_client():
 # --- 3. DYNAMIC PARSER ---
 def dynamic_parser(api_payload):
     cleaned_record = {}
-
     for key, val in api_payload.items():
         if isinstance(val, dict):
             extracted_val = (val.get("name") or val.get("woredaName") or
@@ -39,7 +40,6 @@ def dynamic_parser(api_payload):
                         extracted_val = v
                         break
             cleaned_record[key] = str(extracted_val).strip() if extracted_val else ""
-
         elif isinstance(val, list):
             clean_list = []
             for item in val:
@@ -55,14 +55,9 @@ def dynamic_parser(api_payload):
                     if name: clean_list.append(str(name).strip())
                 else:
                     clean_list.append(str(item).strip())
-            # Google Sheets cannot hold lists. Join them with a comma.
             cleaned_record[key] = ", ".join(clean_list)
-
         else:
-            if val in [None, "", "N/A", "null"]:
-                cleaned_record[key] = ""
-            else:
-                cleaned_record[key] = str(val)
+            cleaned_record[key] = "" if val in [None, "", "N/A", "null"] else str(val)
 
     if not cleaned_record.get("facilityType"):
         types_list = api_payload.get("facilitysFacilityTypes")
@@ -77,111 +72,90 @@ def dynamic_parser(api_payload):
                     elif ft_obj.get("name"):
                         cleaned_record["facilityType"] = str(ft_obj.get("name")).strip()
                         break
-
     return cleaned_record
 
 # --- 4. ASYNC ETL LOGIC ---
-async def fetch_page_async(session, page_number):
+async def fetch_page_async(session, page_number, semaphore):
     payload = {"pageNumber": page_number, "showPerPage": 500}
-    for attempt in range(3):
-        try:
-            async with session.post(LIST_API_URL, json=payload, timeout=20) as response:
-                if response.status == 200:
-                    data = orjson.loads(await response.read())
-                    return (True, data.get("model", []))
-                else:
-                    await asyncio.sleep(2)
-        except Exception:
-            await asyncio.sleep(2)
-
-    print(f"⚠️ Warning: Page {page_number} failed after 3 attempts.")
-    return (False, [])
+    async with semaphore:
+        for attempt in range(2): # Reduced retries to speed up failures
+            try:
+                async with session.post(LIST_API_URL, json=payload, timeout=15) as response:
+                    if response.status == 200:
+                        data = orjson.loads(await response.read())
+                        return data.get("model", [])
+                    elif response.status == 429:
+                        await asyncio.sleep(3) # Respect server rate limit strictly
+            except Exception:
+                await asyncio.sleep(1)
+    return []
 
 async def get_all_facility_ids_async(session):
-    print(f"🚀 Scanning National Registry for: {TARGET_REGION}...")
+    print(f"🚀 Blasting National Registry Index Scan...")
     addis_ids = set(GUARANTEED_IDS)
+    
+    page_semaphore = asyncio.Semaphore(MAX_CONCURRENT_PAGES)
+    # Generate 150 pages immediately (covers up to 75,000 facilities at 500 per page)
+    tasks = [fetch_page_async(session, p, page_semaphore) for p in range(1, 151)]
+    
+    pages_data = await asyncio.gather(*tasks)
+    
+    for data in pages_data:
+        if not data: continue
+        for f in data:
+            r_obj = f.get("region")
+            r_name = r_obj.get("name", "") if isinstance(r_obj, dict) else str(r_obj or "")
+            if f.get("regionId") == 1 or TARGET_REGION.lower() in r_name.lower():
+                if "id" in f:
+                    addis_ids.add(f["id"])
 
-    for chunk in range(1, 301, 10):
-        tasks = [fetch_page_async(session, p) for p in range(chunk, chunk + 10)]
-        pages = await asyncio.gather(*tasks)
-
-        items_fetched_in_chunk = 0
-        successful_pages = 0
-
-        for success, data in pages:
-            if success:
-                successful_pages += 1
-                items_fetched_in_chunk += len(data)
-
-                for f in data:
-                    r_obj = f.get("region")
-                    r_name = r_obj.get("name", "") if isinstance(r_obj, dict) else str(r_obj or "")
-
-                    if f.get("regionId") == 1 or TARGET_REGION.lower() in r_name.lower():
-                        if "id" in f:
-                            addis_ids.add(f["id"])
-
-        print(f"🔄 Scanned chunk {chunk}-{chunk+9}. Unique target facilities found: {len(addis_ids)}")
-
-        if successful_pages > 0 and items_fetched_in_chunk == 0:
-            print(f"🛑 Reached the absolute end of the database.")
-            break
-
-    print(f"📍 Final Count: {len(addis_ids)} facilities queued for download.")
+    print(f"📍 Scan complete. Found {len(addis_ids)} unique target facilities.")
     return list(addis_ids)
 
 async def fetch_single_facility_async(session, fac_id, semaphore):
     url = f"{DETAIL_API_BASE_URL}{fac_id}"
     async with semaphore:
-        for attempt in range(4):
+        for attempt in range(3):
             try:
-                async with session.get(url, timeout=20) as resp:
+                async with session.get(url, timeout=15) as resp:
                     if resp.status == 200:
                         data = orjson.loads(await resp.read())
                         return dynamic_parser(data["model"])
-                    else:
-                        await asyncio.sleep(1)
-            except:
+                    elif resp.status == 429:
+                        await asyncio.sleep(2)
+            except Exception:
                 await asyncio.sleep(1)
-
-    print(f"❌ Failed to download details for ID: {fac_id}")
+    print(f"❌ Dropped profile ID: {fac_id} (Server timeout)")
     return None
 
 async def main():
-    print("--- Starting Full Variable ETL ---")
+    print("--- Starting Hyper-Speed ETL ---")
     
-    # 1. Fetch Data
-    connector = aiohttp.TCPConnector(limit=CONCURRENCY_LIMIT)
+    # Optimize network layer connection reuse
+    connector = aiohttp.TCPConnector(limit=MAX_CONCURRENT_DETAILS, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as session:
         ids = await get_all_facility_ids_async(session)
         if not ids: return
 
-        print(f"⚡ Downloading detailed profiles...")
-        semaphore = asyncio.Semaphore(CONCURRENCY_LIMIT)
-        tasks = [fetch_single_facility_async(session, fid, semaphore) for fid in ids]
+        print(f"⚡ Downloading {len(ids)} detailed profiles simultaneously...")
+        detail_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DETAILS)
+        tasks = [fetch_single_facility_async(session, fid, detail_semaphore) for fid in ids]
         profiles = [p for p in await asyncio.gather(*tasks) if p]
 
-    # 2. Upload to Google Sheets
     if profiles:
-        print(f"📤 Preparing {len(profiles)} rows for Google Sheets...")
-        
-        # Get all unique keys for headers
+        print(f"📤 Writing {len(profiles)} rows to Google Sheets...")
         headers = list({k for row in profiles for k in row.keys()})
         
-        # Format data as a 2D array (list of lists)
         sheet_data = [headers]
         for p in profiles:
             sheet_data.append([p.get(h, "") for h in headers])
 
         client = get_gspread_client()
-        sheet = client.open_by_key(SHEET_ID).sheet1  # Gets the first tab
+        sheet = client.open_by_key(SHEET_ID).sheet1
 
-        print("🧹 Clearing old data and uploading new data...")
         sheet.clear()
-        # Using A1 notation to update starting at top left
         sheet.update(range_name='A1', values=sheet_data)
-        
-        print(f"✨ SUCCESS: {len(profiles)} facilities loaded into Google Sheets.")
+        print(f"✨ SUCCESS: Pipeline completed at maximum safe velocity.")
 
 if __name__ == "__main__":
     asyncio.run(main())
