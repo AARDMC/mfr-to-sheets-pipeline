@@ -16,13 +16,17 @@ GUARANTEED_IDS = [1098114]
 # ⚡ HYPER-PERFORMANCE TUNING
 MAX_CONCURRENT_PAGES = 40   # How many index pages to scan at once
 MAX_CONCURRENT_DETAILS = 60 # How many profile downloads to run at once
+BATCH_WRITE_SIZE = 500      # Rows per batch for Google Sheets writes
 
 # --- 2. AUTHENTICATION ---
 def get_gspread_client():
     creds_json = os.environ.get("GOOGLE_CREDENTIALS_JSON")
     if not creds_json:
         raise SystemExit("❌ CREDENTIAL ERROR: 'GOOGLE_CREDENTIALS_JSON' env variable not found.")
-    creds_dict = json.loads(creds_json)
+    try:
+        creds_dict = json.loads(creds_json)
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"❌ CREDENTIAL ERROR: Invalid JSON in 'GOOGLE_CREDENTIALS_JSON': {str(e)}")
     scopes = ["https://www.googleapis.com/auth/spreadsheets"]
     creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
     return gspread.authorize(creds)
@@ -78,16 +82,21 @@ def dynamic_parser(api_payload):
 async def fetch_page_async(session, page_number, semaphore):
     payload = {"pageNumber": page_number, "showPerPage": 500}
     async with semaphore:
-        for attempt in range(2): 
+        for attempt in range(3):
             try:
                 async with session.post(LIST_API_URL, json=payload, timeout=15) as response:
                     if response.status == 200:
                         data = orjson.loads(await response.read())
                         return data.get("model", [])
                     elif response.status == 429:
-                        await asyncio.sleep(3) 
-            except Exception:
-                await asyncio.sleep(1)
+                        wait_time = 2 ** attempt  # Exponential backoff: 1, 2, 4 seconds
+                        print(f"⏳ Rate limited on page {page_number}, waiting {wait_time}s...")
+                        await asyncio.sleep(wait_time)
+            except Exception as e:
+                if attempt < 2:
+                    await asyncio.sleep(2 ** attempt)
+                else:
+                    print(f"⚠️  Failed to fetch page {page_number}: {str(e)}")
     return []
 
 async def get_all_facility_ids_async(session):
@@ -122,11 +131,39 @@ async def fetch_single_facility_async(session, fac_id, semaphore):
                         data = orjson.loads(await resp.read())
                         return dynamic_parser(data["model"])
                     elif resp.status == 429:
-                        await asyncio.sleep(2)
-            except Exception:
-                await asyncio.sleep(1)
-    print(f"❌ Dropped profile ID: {fac_id} (Server timeout)")
+                        wait_time = 2 ** attempt  # Exponential backoff
+                        await asyncio.sleep(wait_time)
+            except Exception as e:
+                if attempt < 2:
+                    await asyncio.sleep(2 ** attempt)
+    print(f"❌ Dropped profile ID: {fac_id} (Server timeout after retries)")
     return None
+
+def batch_update_sheet(sheet, sheet_data):
+    """Batch write data to Google Sheets with retry logic."""
+    for attempt in range(3):
+        try:
+            # Calculate batch size to stay within API limits
+            total_rows = len(sheet_data)
+            for i in range(0, total_rows, BATCH_WRITE_SIZE):
+                batch = sheet_data[i:i + BATCH_WRITE_SIZE]
+                start_row = i + 1
+                range_name = f'A{start_row}' if i == 0 else f'A{start_row}'
+                
+                print(f"  📝 Writing rows {start_row} to {start_row + len(batch) - 1}...")
+                sheet.update(range_name=range_name, values=batch)
+            
+            print("✅ Sheet update completed successfully!")
+            return True
+        except Exception as e:
+            if attempt < 2:
+                wait_time = 2 ** attempt
+                print(f"⚠️  Sheet update failed, retrying in {wait_time}s: {str(e)}")
+                import time
+                time.sleep(wait_time)
+            else:
+                print(f"❌ Sheet update failed after {attempt + 1} attempts: {str(e)}")
+                raise
 
 async def main():
     print("--- Starting Hyper-Speed ETL ---")
@@ -135,7 +172,9 @@ async def main():
     connector = aiohttp.TCPConnector(limit=MAX_CONCURRENT_DETAILS, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as session:
         ids = await get_all_facility_ids_async(session)
-        if not ids: return
+        if not ids:
+            print("⚠️  No facilities found. Exiting.")
+            return
 
         print(f"⚡ Downloading {len(ids)} detailed profiles simultaneously...")
         detail_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DETAILS)
@@ -145,6 +184,10 @@ async def main():
     if profiles:
         print(f"📤 Writing {len(profiles)} rows to Google Sheets...")
         headers = list({k for row in profiles for k in row.keys()})
+        
+        if not headers:
+            print("⚠️  No headers found in profiles. Exiting.")
+            return
         
         sheet_data = [headers]
         for p in profiles:
@@ -157,12 +200,17 @@ async def main():
                 row.append(val)
             sheet_data.append(row)
 
-        client = get_gspread_client()
-        sheet = client.open_by_key(SHEET_ID).sheet1
-
-        sheet.clear()
-        sheet.update(range_name='A1', values=sheet_data)
-        print(f"✨ SUCCESS: Pipeline completed at maximum safe velocity.")
+        try:
+            client = get_gspread_client()
+            sheet = client.open_by_key(SHEET_ID).sheet1
+            sheet.clear()
+            batch_update_sheet(sheet, sheet_data)
+            print(f"✨ SUCCESS: Pipeline completed at maximum safe velocity.")
+        except Exception as e:
+            print(f"❌ FATAL ERROR: Failed to update Google Sheet: {str(e)}")
+            raise
+    else:
+        print("⚠️  No profiles downloaded. Check API connectivity and filters.")
 
 if __name__ == "__main__":
     asyncio.run(main())
