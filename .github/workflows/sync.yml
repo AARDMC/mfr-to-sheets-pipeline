@@ -4,7 +4,10 @@ on:
   schedule:
     # Runs at minute 0 past hour 0 and 12 (UTC time)
     - cron: '0 0,12 * * *'
-  workflow_dispatch: # Allows you to run it manually from the GitHub UI
+  workflow_dispatch: 
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
   run-sync:
