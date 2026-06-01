@@ -78,14 +78,14 @@ def dynamic_parser(api_payload):
 async def fetch_page_async(session, page_number, semaphore):
     payload = {"pageNumber": page_number, "showPerPage": 500}
     async with semaphore:
-        for attempt in range(2): # Reduced retries to speed up failures
+        for attempt in range(2): 
             try:
                 async with session.post(LIST_API_URL, json=payload, timeout=15) as response:
                     if response.status == 200:
                         data = orjson.loads(await response.read())
                         return data.get("model", [])
                     elif response.status == 429:
-                        await asyncio.sleep(3) # Respect server rate limit strictly
+                        await asyncio.sleep(3) 
             except Exception:
                 await asyncio.sleep(1)
     return []
@@ -148,7 +148,14 @@ async def main():
         
         sheet_data = [headers]
         for p in profiles:
-            sheet_data.append([p.get(h, "") for h in headers])
+            row = []
+            for h in headers:
+                val = str(p.get(h, ""))
+                # If the text is huge, cut it off at 49,000 characters to pass Google Sheets limits
+                if len(val) > 49000:
+                    val = val[:49000] + "... [TRUNCATED DUE TO GOOGLE SHEETS LIMIT]"
+                row.append(val)
+            sheet_data.append(row)
 
         client = get_gspread_client()
         sheet = client.open_by_key(SHEET_ID).sheet1
