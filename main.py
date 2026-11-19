@@ -1,6 +1,8 @@
 import os
 import json
 import asyncio
+import random
+import time
 import aiohttp
 import orjson
 import gspread
@@ -13,12 +15,36 @@ DETAIL_API_BASE_URL = "https://mfr.moh.gov.et/api/facility/?id="
 TARGET_REGION = "Addis Ababa City Administration"
 GUARANTEED_IDS = [1098114]
 
-# ⚡ HYPER-PERFORMANCE TUNING
-MAX_CONCURRENT_PAGES = 40   
-MAX_CONCURRENT_DETAILS = 45 # Safely lowered to capture all 5305 rows without timeouts
-BATCH_WRITE_SIZE = 500      
+# ⚡ PERFORMANCE / RELIABILITY TUNING
+MAX_CONCURRENT_PAGES = 40
+MAX_CONCURRENT_DETAILS = 45
+RESCUE_CONCURRENCY = 8       # slow second pass for requests that failed under load
+BATCH_WRITE_SIZE = 500
+PAGE_SIZE = 500
+MAX_PAGES = 150
+HTTP_TIMEOUT = 30            # total seconds per request (15 was too tight at 45 concurrent)
 
-# --- 2. AUTHENTICATION ---
+
+# --- 2. HELPERS ---
+def backoff(attempt, base=1, cap=30):
+    """Exponential backoff with jitter so concurrent clients don't re-sync."""
+    return min(cap, base * (2 ** attempt)) + random.uniform(0, 0.75)
+
+
+def retry_sync(fn, *args, attempts=5, **kwargs):
+    """Retry ANY Google API call, not just the batch write."""
+    for attempt in range(attempts):
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:
+            if attempt == attempts - 1:
+                raise
+            wait = backoff(attempt)
+            print(f"  retrying {getattr(fn, '__name__', fn)} in {wait:.1f}s ({exc})")
+            time.sleep(wait)
+
+
+# --- 3. AUTHENTICATION ---
 def get_gspread_client():
     creds_json = os.environ.get("GOOGLE_CREDENTIALS_JSON")
     if not creds_json:
@@ -31,7 +57,8 @@ def get_gspread_client():
     creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
     return gspread.authorize(creds)
 
-# --- 3. DYNAMIC PARSER ---
+
+# --- 4. DYNAMIC PARSER ---
 def dynamic_parser(api_payload):
     cleaned_record = {}
     for key, val in api_payload.items():
@@ -44,7 +71,7 @@ def dynamic_parser(api_payload):
                         extracted_val = v
                         break
             cleaned_record[key] = str(extracted_val).strip() if extracted_val else ""
-            
+
         elif isinstance(val, list):
             clean_list = []
             for item in val:
@@ -57,11 +84,12 @@ def dynamic_parser(api_payload):
                             name = ft.get("name") or ft.get("facilityTypeName")
                         else:
                             name = ft
-                    if name: clean_list.append(str(name).strip())
+                    if name:
+                        clean_list.append(str(name).strip())
                 else:
                     clean_list.append(str(item).strip())
             cleaned_record[key] = ", ".join(clean_list)
-            
+
         else:
             if val is None or val == "" or str(val).lower() in ["n/a", "null", "<null>"]:
                 cleaned_record[key] = ""
@@ -84,126 +112,219 @@ def dynamic_parser(api_payload):
                         break
     return cleaned_record
 
-# --- 4. ASYNC ETL LOGIC ---
+
+# --- 5. ASYNC ETL LOGIC ---
+# Fetchers return an explicit (result, failed_key) tuple so a failed request is
+# never confused with a legitimately empty page / missing profile.
+
 async def fetch_page_async(session, page_number, semaphore):
-    payload = {"pageNumber": page_number, "showPerPage": 500}
+    payload = {"pageNumber": page_number, "showPerPage": PAGE_SIZE}
+    timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT)
     async with semaphore:
-        for attempt in range(3):
+        for attempt in range(5):
+            wait = backoff(attempt)
             try:
-                async with session.post(LIST_API_URL, json=payload, timeout=15) as response:
+                async with session.post(LIST_API_URL, json=payload, timeout=timeout) as response:
                     if response.status == 200:
-                        data = orjson.loads(await response.read())
-                        return data.get("model", [])
-                    elif response.status == 429:
-                        wait_time = 2 ** attempt
-                        await asyncio.sleep(wait_time)
+                        return orjson.loads(await response.read()), None
+                    if response.status == 429:
+                        wait = float(response.headers.get("Retry-After", wait))
             except Exception:
-                if attempt < 2: await asyncio.sleep(2 ** attempt)
+                pass  # fall through to backoff
+            if attempt < 4:
+                await asyncio.sleep(wait)
+    return None, page_number
+
+
+def _records_from(data):
+    """The API wraps results in `model`; tolerate a bare list too."""
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        return data.get("model") or []
     return []
 
+
 async def get_all_facility_ids_async(session):
-    print(f"🚀 Blasting National Registry Index Scan...")
+    print("🚀 Scanning National Registry Index...")
     addis_ids = set(GUARANTEED_IDS)
-    
+
+    # Read page 1 first so we can use the API's own total instead of guessing 150 pages.
+    first_data, first_fail = await fetch_page_async(session, 1, asyncio.Semaphore(1))
+    if first_fail is not None:
+        raise SystemExit("❌ FATAL: could not fetch even page 1 of the registry index.")
+
+    total_pages = MAX_PAGES
+    meta = first_data if isinstance(first_data, dict) else {}
+    for key in ("totalCount", "total", "count", "totalRecords", "totalItems"):
+        if key in meta:
+            try:
+                needed = -(-int(meta[key]) // PAGE_SIZE)
+                if needed > total_pages:
+                    print(f"   API reports {meta[key]} records -> scanning {needed} pages")
+                    total_pages = needed
+            except (TypeError, ValueError):
+                pass
+            break
+
     page_semaphore = asyncio.Semaphore(MAX_CONCURRENT_PAGES)
-    tasks = [fetch_page_async(session, p, page_semaphore) for p in range(1, 151)]
-    pages_data = await asyncio.gather(*tasks)
-    
-    for data in pages_data:
-        if not data: continue
+    tasks = [fetch_page_async(session, p, page_semaphore) for p in range(2, total_pages + 1)]
+    results = [(first_data, None)] + await asyncio.gather(*tasks)
+
+    pages, failed_pages = [], []
+    for data, failed_page in results:
+        if failed_page is not None:
+            failed_pages.append(failed_page)
+        else:
+            pages.append(_records_from(data))
+
+    if failed_pages:
+        print(f"   Retrying {len(failed_pages)} failed index pages at low concurrency...")
+        rescue_sem = asyncio.Semaphore(RESCUE_CONCURRENCY)
+        rescue = await asyncio.gather(
+            *[fetch_page_async(session, p, rescue_sem) for p in failed_pages]
+        )
+        for data, failed_page in rescue:
+            if failed_page is None:
+                pages.append(_records_from(data))
+            else:
+                print(f"   ❌ still failing: index page {failed_page}")
+
+        if any(fp is not None for _, fp in rescue):
+            raise SystemExit("❌ FATAL: some index pages never loaded. Aborting to avoid a partial write.")
+
+    for data in pages:
         for f in data:
             r_obj = f.get("region")
             r_name = r_obj.get("name", "") if isinstance(r_obj, dict) else str(r_obj or "")
+            # Verify that regionId == 1 really is Addis Ababa on your API.
             if f.get("regionId") == 1 or TARGET_REGION.lower() in r_name.lower():
-                if "id" in f:
+                if f.get("id") is not None:
                     addis_ids.add(f["id"])
 
     print(f"📍 Scan complete. Found {len(addis_ids)} unique target facilities.")
     return list(addis_ids)
 
+
 async def fetch_single_facility_async(session, fac_id, semaphore):
+    """Returns (profile, fac_id, error_kind) where error_kind is None/'missing'/'failed'."""
     url = f"{DETAIL_API_BASE_URL}{fac_id}"
+    timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT)
     async with semaphore:
-        # 5 retries to ensure we don't drop those 10 missing rows
         for attempt in range(5):
+            wait = backoff(attempt)
             try:
-                async with session.get(url, timeout=15) as resp:
+                async with session.get(url, timeout=timeout) as resp:
                     if resp.status == 200:
                         data = orjson.loads(await resp.read())
-                        return dynamic_parser(data["model"])
-                    elif resp.status == 429:
-                        wait_time = 2 ** attempt
-                        await asyncio.sleep(wait_time)
+                        return dynamic_parser(data["model"]), fac_id, None
+                    if resp.status == 404:
+                        # Registry deleted this facility between the index scan and now.
+                        return None, fac_id, "missing"
+                    if resp.status == 429:
+                        wait = float(resp.headers.get("Retry-After", wait))
             except Exception:
-                if attempt < 4:
-                    await asyncio.sleep(2 ** attempt)
-                    
-    print(f"❌ Dropped profile ID: {fac_id} (Server timeout after 5 retries)")
-    return None
+                pass
+            if attempt < 4:
+                await asyncio.sleep(wait)
+    return None, fac_id, "failed"
+
 
 def batch_update_sheet(sheet, sheet_data):
-    for attempt in range(3):
-        try:
-            total_rows = len(sheet_data)
-            for i in range(0, total_rows, BATCH_WRITE_SIZE):
-                batch = sheet_data[i:i + BATCH_WRITE_SIZE]
-                start_row = i + 1
-                range_name = f'A{start_row}'
-                print(f"  📝 Writing rows {start_row} to {start_row + len(batch) - 1}...")
-                sheet.update(range_name=range_name, values=batch)
-            print("✅ Sheet update completed successfully!")
-            return True
-        except Exception as e:
-            if attempt < 2:
-                import time
-                time.sleep(2 ** attempt)
-            else:
-                raise
+    """Write one batch at a time; a failure only re-tries that batch."""
+    total_rows = len(sheet_data)
+    for i in range(0, total_rows, BATCH_WRITE_SIZE):
+        batch = sheet_data[i:i + BATCH_WRITE_SIZE]
+        start_row = i + 1
+        print(f"  📝 Writing rows {start_row} to {start_row + len(batch) - 1}...")
+        retry_sync(sheet.update, range_name=f"A{start_row}", values=batch)
+    print("✅ Sheet update completed successfully!")
+
 
 async def main():
-    print("--- Starting Hyper-Speed ETL ---")
-    
+    print("--- Starting ETL ---")
+
+    timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT)
     connector = aiohttp.TCPConnector(limit=MAX_CONCURRENT_DETAILS, ttl_dns_cache=300)
-    async with aiohttp.ClientSession(connector=connector) as session:
+    async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
         ids = await get_all_facility_ids_async(session)
-        if not ids: return
+        if not ids:
+            raise SystemExit("❌ FATAL: no facility IDs found. Nothing was written.")
 
-        print(f"⚡ Downloading {len(ids)} detailed profiles simultaneously...")
+        print(f"⚡ Downloading {len(ids)} detailed profiles...")
         detail_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DETAILS)
-        tasks = [fetch_single_facility_async(session, fid, detail_semaphore) for fid in ids]
-        profiles = [p for p in await asyncio.gather(*tasks) if p]
+        results = await asyncio.gather(
+            *[fetch_single_facility_async(session, fid, detail_semaphore) for fid in ids]
+        )
+        profiles = [p for p, _, err in results if err is None]
+        missing_ids = [fid for _, fid, err in results if err == "missing"]
+        failed_ids = [fid for _, fid, err in results if err == "failed"]
 
-    if profiles:
-        print(f"📤 Writing {len(profiles)} rows to Google Sheets...")
-        
-        # 🎯 DYNAMIC ORDER: dict.fromkeys() preserves the exact API payload order while removing duplicates
-        headers = list(dict.fromkeys(k for row in profiles for k in row.keys()))
-        
-        if not headers:
-            print("⚠️  No headers found in profiles. Exiting.")
-            return
+        if missing_ids:
+            print(f"   skipping {len(missing_ids)} deleted facilities (404): {missing_ids}")
 
-        sheet_data = [headers]
-        for p in profiles:
-            row = []
-            for h in headers:
-                val = str(p.get(h, ""))
-                if len(val) > 49000:
-                    val = val[:49000] + "... [TRUNCATED DUE TO GOOGLE SHEETS LIMIT]"
-                row.append(val)
-            sheet_data.append(row)
+        if failed_ids:
+            print(f"   Rescue pass for {len(failed_ids)} profiles...")
+            rescue_sem = asyncio.Semaphore(RESCUE_CONCURRENCY)
+            rescue = await asyncio.gather(
+                *[fetch_single_facility_async(session, fid, rescue_sem) for fid in failed_ids]
+            )
+            for profile, fid, err in rescue:
+                if err is None:
+                    profiles.append(profile)
+                elif err == "missing":
+                    print(f"   skipping deleted facility {fid} (404)")
+                else:
+                    print(f"   ❌ still failing: {fid}")
 
-        client = get_gspread_client()
-        sheet = client.open_by_key(SHEET_ID).worksheet("MFR")
-        
-        print("🧹 Clearing old data...")
-        sheet.clear()
-        
-        print("📐 Resizing spreadsheet to fit all new data...")
-        sheet.resize(rows=len(sheet_data), cols=len(headers))
-        
-        batch_update_sheet(sheet, sheet_data)
-        print(f"✨ SUCCESS: Pipeline completed at maximum safe velocity.")
+            if any(err == "failed" for _, _, err in rescue):
+                raise SystemExit(
+                    "❌ FATAL: some profiles could not be fetched. "
+                    "Leaving the existing sheet untouched rather than writing partial data."
+                )
+
+    if not profiles:
+        raise SystemExit("❌ FATAL: no profiles fetched. Leaving the existing sheet untouched.")
+
+    print(f"📤 Preparing {len(profiles)} rows for Google Sheets...")
+
+    # Keep the existing header order so downstream consumers never see columns move.
+    # Any brand-new keys are appended in sorted order.
+    client = get_gspread_client()
+    sheet = retry_sync(lambda: client.open_by_key(SHEET_ID).worksheet("MFR"))
+
+    key_set = {k for row in profiles for k in row}
+    try:
+        existing_header = retry_sync(sheet.row_values, 1)
+    except Exception:
+        existing_header = []
+    headers = [h for h in existing_header if h in key_set]
+    headers += sorted(key_set - set(headers))
+
+    if not headers:
+        raise SystemExit("⚠️  No headers found in profiles. Exiting.")
+
+    sheet_data = [headers]
+    for p in profiles:
+        row = []
+        for h in headers:
+            val = str(p.get(h, ""))
+            if len(val) > 49000:
+                val = val[:49000] + "... [TRUNCATED DUE TO GOOGLE SHEETS LIMIT]"
+            row.append(val)
+        sheet_data.append(row)
+
+    # Order matters: resize BEFORE clear. If resize fails, old data stays intact.
+    print("📐 Resizing spreadsheet to fit all new data...")
+    retry_sync(sheet.resize, rows=len(sheet_data), cols=len(headers))
+
+    print("🧹 Clearing old data...")
+    retry_sync(sheet.clear)
+
+    batch_update_sheet(sheet, sheet_data)
+    print(f"✨ SUCCESS: wrote {len(profiles)} rows x {len(headers)} columns "
+          f"({len(missing_ids)} deleted facilities skipped).")
+
 
 if __name__ == "__main__":
     asyncio.run(main())
