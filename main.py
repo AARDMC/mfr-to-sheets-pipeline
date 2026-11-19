@@ -10,9 +10,12 @@ from google.oauth2.service_account import Credentials
 
 # --- 1. CONFIGURATION ---
 SHEET_ID = "1Gl1p5-S1rTe5VgeU_TpqApFPtdRyFNrWM1bSAWoDnhU"
-LIST_API_URL = "https://mfr.moh.gov.et/api/Facility/GetFacilities"
+# The old list endpoint (mfr.moh.gov.et/api/Facility/GetFacilities) is broken
+# server-side. The public register exposes a working, unauthenticated proxy.
+LIST_API_URL = "https://mfrpublic.moh.gov.et/api/mfr/facility/GetFacilities"
 DETAIL_API_BASE_URL = "https://mfr.moh.gov.et/api/facility/?id="
 TARGET_REGION = "Addis Ababa City Administration"
+REGION_ID = 1
 GUARANTEED_IDS = [1098114]
 
 # ⚡ PERFORMANCE / RELIABILITY TUNING
@@ -20,7 +23,7 @@ MAX_CONCURRENT_PAGES = 40
 MAX_CONCURRENT_DETAILS = 45
 RESCUE_CONCURRENCY = 8       # slow second pass for requests that failed under load
 BATCH_WRITE_SIZE = 500
-PAGE_SIZE = 500
+PAGE_SIZE = 100            # public proxy rejects showPerPage > 100
 MAX_PAGES = 150
 HTTP_TIMEOUT = 30            # total seconds per request (15 was too tight at 45 concurrent)
 
@@ -139,7 +142,7 @@ def dynamic_parser(api_payload):
 # never confused with a legitimately empty page / missing profile.
 
 async def fetch_page_async(session, page_number, semaphore):
-    payload = {"pageNumber": page_number, "showPerPage": PAGE_SIZE}
+    payload = {"pageNumber": page_number, "showPerPage": PAGE_SIZE, "regionId": [REGION_ID]}
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT)
     async with semaphore:
         for attempt in range(5):
@@ -176,6 +179,14 @@ async def get_all_facility_ids_async(session):
         raise SystemExit("❌ FATAL: could not fetch even page 1 of the registry index.")
 
     total_pages = MAX_PAGES
+    first_rows = _records_from(first_data)
+    if first_rows and isinstance(first_rows[0], dict) and first_rows[0].get("pageCount"):
+        try:
+            total_pages = int(first_rows[0]["pageCount"])
+            print(f"   API reports {total_pages} pages of results")
+        except (TypeError, ValueError):
+            pass
+
     meta = first_data if isinstance(first_data, dict) else {}
     for key in ("totalCount", "total", "count", "totalRecords", "totalItems"):
         if key in meta:
@@ -219,7 +230,7 @@ async def get_all_facility_ids_async(session):
             r_obj = f.get("region")
             r_name = r_obj.get("name", "") if isinstance(r_obj, dict) else str(r_obj or "")
             # Verify that regionId == 1 really is Addis Ababa on your API.
-            if f.get("regionId") == 1 or TARGET_REGION.lower() in r_name.lower():
+            if f.get("regionId") == REGION_ID or TARGET_REGION.lower() in r_name.lower():
                 if f.get("id") is not None:
                     addis_ids.add(f["id"])
 
