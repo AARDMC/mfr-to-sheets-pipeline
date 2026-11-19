@@ -44,6 +44,27 @@ def retry_sync(fn, *args, attempts=5, **kwargs):
             time.sleep(wait)
 
 
+def warn_fallback(row_count, missing_count):
+    """Flag the run clearly in GitHub Actions without failing a successful sync."""
+    message = (
+        "Registry index API was unavailable - refreshed facilities using IDs already in the sheet. "
+        "Newly registered facilities could not be discovered until the MFR API is repaired."
+    )
+    print(f"::warning::{message}")
+
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary_path:
+        return
+    try:
+        with open(summary_path, "a", encoding="utf-8") as fh:
+            fh.write("## ⚠️ Registry index fallback used\n\n")
+            fh.write(f"{message}\n\n")
+            fh.write(f"- Rows refreshed: **{row_count}**\n")
+            fh.write(f"- Deleted facilities skipped: **{missing_count}**\n\n")
+    except OSError as exc:
+        print(f"  (could not write job summary: {exc})")
+
+
 # --- 3. AUTHENTICATION ---
 def get_gspread_client():
     creds_json = os.environ.get("GOOGLE_CREDENTIALS_JSON")
@@ -355,6 +376,9 @@ async def main():
     print(f"✨ SUCCESS: wrote {len(profiles)} rows x {len(headers)} columns "
           f"({len(missing_ids)} deleted facilities skipped"
           + (", ID fallback used because registry index was down)." if used_fallback else ")."))
+
+    if used_fallback:
+        warn_fallback(len(profiles), len(missing_ids))
 
 
 if __name__ == "__main__":
