@@ -206,6 +206,27 @@ async def get_all_facility_ids_async(session):
     return list(addis_ids)
 
 
+def get_ids_from_sheet(sheet):
+    """Fallback index: reuse facility IDs already in the sheet when the registry index API is down."""
+    header = retry_sync(sheet.row_values, 1)
+    id_col = next((i for i, h in enumerate(header) if str(h).strip().lower() == "id"), None)
+    if id_col is None:
+        raise SystemExit("❌ FATAL: sheet has no 'id' column; cannot recover facility IDs.")
+    values = retry_sync(sheet.col_values, id_col + 1)
+    ids = []
+    for raw in values[1:]:  # skip header
+        raw = str(raw).strip()
+        if raw.isdigit():
+            ids.append(int(raw))
+    if not ids:
+        raise SystemExit("❌ FATAL: sheet 'id' column is empty; cannot recover facility IDs.")
+    for guaranteed in GUARANTEED_IDS:
+        if guaranteed not in ids:
+            ids.append(guaranteed)
+    print(f"   recovered {len(ids)} facility IDs from the existing sheet")
+    return ids
+
+
 async def fetch_single_facility_async(session, fac_id, semaphore):
     """Returns (profile, fac_id, error_kind) where error_kind is None/'missing'/'failed'."""
     url = f"{DETAIL_API_BASE_URL}{fac_id}"
@@ -244,10 +265,26 @@ def batch_update_sheet(sheet, sheet_data):
 async def main():
     print("--- Starting ETL ---")
 
+    # Get the sheet up front: it is both the write target and the fallback ID source.
+    client = get_gspread_client()
+    sheet = retry_sync(lambda: client.open_by_key(SHEET_ID).worksheet("MFR"))
+    try:
+        existing_header = retry_sync(sheet.row_values, 1)
+    except Exception:
+        existing_header = []
+
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT)
     connector = aiohttp.TCPConnector(limit=MAX_CONCURRENT_DETAILS, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-        ids = await get_all_facility_ids_async(session)
+        used_fallback = False
+        try:
+            ids = await get_all_facility_ids_async(session)
+        except SystemExit as exc:
+            print(f"⚠️  Registry index unavailable ({exc}).")
+            print("⚠️  Falling back to the facility IDs already in the sheet.")
+            ids = get_ids_from_sheet(sheet)
+            used_fallback = True
+
         if not ids:
             raise SystemExit("❌ FATAL: no facility IDs found. Nothing was written.")
 
@@ -290,14 +327,7 @@ async def main():
 
     # Keep the existing header order so downstream consumers never see columns move.
     # Any brand-new keys are appended in sorted order.
-    client = get_gspread_client()
-    sheet = retry_sync(lambda: client.open_by_key(SHEET_ID).worksheet("MFR"))
-
     key_set = {k for row in profiles for k in row}
-    try:
-        existing_header = retry_sync(sheet.row_values, 1)
-    except Exception:
-        existing_header = []
     headers = [h for h in existing_header if h in key_set]
     headers += sorted(key_set - set(headers))
 
@@ -323,7 +353,8 @@ async def main():
 
     batch_update_sheet(sheet, sheet_data)
     print(f"✨ SUCCESS: wrote {len(profiles)} rows x {len(headers)} columns "
-          f"({len(missing_ids)} deleted facilities skipped).")
+          f"({len(missing_ids)} deleted facilities skipped"
+          + (", ID fallback used because registry index was down)." if used_fallback else ")."))
 
 
 if __name__ == "__main__":
