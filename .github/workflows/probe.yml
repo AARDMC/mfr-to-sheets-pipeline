@@ -1,0 +1,32 @@
+name: Sheet Access Probe
+on:
+  workflow_dispatch:
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install gspread google-auth
+      - name: Probe
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+        run: |
+          python - <<'PY'
+          import os, json, gspread
+          from google.oauth2.service_account import Credentials
+          info = json.loads(os.environ["GOOGLE_CREDENTIALS_JSON"])
+          print("SERVICE_ACCOUNT_EMAIL:", info.get("client_email"))
+          print("PROJECT:", info.get("project_id"))
+          creds = Credentials.from_service_account_info(info, scopes=["https://www.googleapis.com/auth/spreadsheets"])
+          gc = gspread.authorize(creds)
+          for sid in ["1ck0bnINN6jdXE4I58YDpBMOf4P3IGj-WS1guIiTkMqQ", "1Gl1p5-S1rTe5VgeU_TpqApFPtdRyFNrWM1bSAWoDnhU"]:
+              try:
+                  sh = gc.open_by_key(sid)
+                  print("ACCESS_OK:", sid, "|", sh.title, "|", [w.title for w in sh.worksheets()])
+              except Exception as e:
+                  print("ACCESS_FAIL:", sid, "|", type(e).__name__, "|", str(e)[:300])
+          PY
