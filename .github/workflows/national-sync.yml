@@ -1,0 +1,42 @@
+name: National MFR to Ethiopia MFR Sheet
+
+on:
+  schedule:
+    # Every 12 hours, offset from the Addis-only job so they never overlap.
+    - cron: '30 0,12 * * *'
+  workflow_dispatch:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  national-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: pip install -r requirements.txt
+
+      - name: Verify Google credentials secret
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+        run: |
+          if [ -z "$GOOGLE_CREDENTIALS_JSON" ]; then
+            echo "::error::This repository has no GOOGLE_CREDENTIALS_JSON secret. Add it under Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
+      - name: Run National ETL Script
+        env:
+          GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+        run: python national.py
