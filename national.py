@@ -20,6 +20,55 @@ DETAIL_API_BASE_URL = "https://mfr.moh.gov.et/api/facility/?id="
 REGION_IDS = []
 GUARANTEED_IDS = [1098114]
 
+
+# Fixed column order for the Google Sheet. This is the contract downstream users
+# (Excel, Power BI, lookups) rely on, so it is pinned here instead of being derived
+# from whatever order the registry happens to return. Columns the API stops
+# returning are skipped; brand-new columns are appended at the end, never inserted.
+COLUMN_ORDER = [
+    "id", "facilityId", "ethiopianNationalFacilityId", "hmisCode", "dhis2Id", "rowGuid",
+    "oldId", "name", "otherName", "oldName", "facilityType", "facilityTypeId",
+    "facilitysFacilityTypes", "isPrimaryHealthCareUnit", "operationalStatus",
+    "operationalStatusId", "status", "statusId", "isActive", "ownership", "ownershipId",
+    "facilityOwnersName", "yearOpened", "yearLicenseLastRenewed", "closedDate",
+    "suspensionStartDate", "suspensionEndDate", "constructionStatus",
+    "constructionStatusId", "region", "regionId", "zone", "zoneId", "woreda", "woredaId",
+    "kebele", "city", "specificAreaName", "streetNumber", "houseNumber", "settlement",
+    "settlementId", "latitude", "longitude", "altitude", "catchmentPopulation", "reportsTo",
+    "reportsToId", "referralLinkage", "referralLinkageId", "phoneNumber", "email", "fax",
+    "website", "postalAddress", "pocName", "pocPhoneNumber", "pocEmail", "pocQualification",
+    "pocRegistrationNumber", "facilityClinicalServices",
+    "facilityDiagnosticAndImagingServices", "otherDiagnosticAndImagingServices",
+    "facilitySupportServices", "facilityTwentyFourHourServiceOffers",
+    "facilityHumanResources", "numberOfMedicalDoctor", "numberOfSpecialistPhysician",
+    "numberOfSubSpecialists", "numberOfHealthOfficer", "numberOfNurse", "numberOfMidwife",
+    "numberOfAnesthesiaProfessional", "numberOfEmergencySurgicalOfficer",
+    "numberOfEmergencyMedicalTechnician", "numberOfPharmacist",
+    "numberOfMedicalLaboratoryTechnician", "numberOfRadiographer",
+    "numberOfPhysiotherapist", "numberOfDentalProfessional",
+    "numberOfEnvironmentalHealthProfessional", "numberOfHealthInformationTechnician",
+    "numberOfHealthExtensionWorker", "numberOfBiomedicalEngineers",
+    "isReceptionRoomAvailable", "numberOfReceptionRooms", "isRecordRoomAvailable",
+    "numberOfRecordRooms", "isAdminRoomAvailable", "numberOfAdministrationRooms",
+    "numberOfOpdRooms", "isEmergencyRoomAvailable", "numberOfEmergencyRooms",
+    "numberOfEmergencyBeds", "isImpatientRoomAvailable", "numberOfIpdRooms",
+    "numberOfInPatientBeds", "isMchRoomAvailable", "numberOfMchRooms",
+    "isDeliveryRoomAvailable", "isMaternityRoomAvailable", "numberOfMaternityBeds",
+    "isIcuRoomAvailable", "numberOfIcuRooms", "numberOfOrRooms",
+    "isLaboratoryRoomAvailable", "numberOfLaboratoryRooms", "isImagingRoomAvailable",
+    "numberOfImagingRooms", "facilitySourceOfWater", "facilitySourceOfPowers",
+    "facilityWasteManagements", "toiletFlushToPipedSewerSystem", "toiletFlushToSepticTank",
+    "toiletFlushToPitLaterine", "toiletVentilatedImprovedPit",
+    "toiletPitLatrineCleanableSlable", "toiletCompositingToilet", "toiletSoakPit",
+    "facilityIctInfrastructures", "numberOfDesktops", "numberOfLaptops", "numberOfTablets",
+    "numberOfServers", "numberOfRoomsWithLan", "facilityCommunications",
+    "twoGInternetAccess", "threeGInternetAccess", "fourGInternetAccess",
+    "transportAmbulances", "numberOfAmbulances", "transportCars", "numberOfCars",
+    "transportMotorcycles", "numberOfMotorcycles", "numberOfOtherModernAvailableTransport",
+    "createdBy", "createdDate", "modifiedBy", "modifiedDate", "isImported", "remark",
+    "attachmentName", "attachment"
+]
+
 # ⚡ PERFORMANCE / RELIABILITY TUNING
 MAX_CONCURRENT_PAGES = 40
 MAX_CONCURRENT_DETAILS = 45
@@ -456,11 +505,16 @@ async def main():
 
     print(f"📤 Preparing {len(profiles)} rows for Google Sheets...")
 
-    # Keep the existing header order so downstream consumers never see columns move.
-    # Any brand-new keys are appended in sorted order.
+    # Use the pinned COLUMN_ORDER so columns never move between runs.
+    # Keys the API stops sending are skipped; brand-new keys go to the end.
     key_set = {k for row in profiles for k in row}
-    headers = [h for h in existing_header if h in key_set]
+    headers = [h for h in COLUMN_ORDER if h in key_set]
     headers += sorted(key_set - set(headers))
+    absent = [h for h in COLUMN_ORDER if h not in key_set]
+    if absent:
+        print(f"   note: {len(absent)} expected columns missing from this response: {absent}")
+    if len(headers) < len(COLUMN_ORDER):
+        print(f"::warning::Sheet has {len(headers)} of the {len(COLUMN_ORDER)} pinned columns.")
 
     if not headers:
         raise SystemExit("⚠️  No headers found in profiles. Exiting.")
